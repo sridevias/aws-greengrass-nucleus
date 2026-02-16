@@ -1179,6 +1179,146 @@ class MqttClientTest {
         assertThat(ee.getCause(), instanceOf(MqttException.class));
     }
 
+    @Test
+    void GIVEN_retained_message_before_SUBACK_WHEN_subscribe_THEN_message_is_delivered_to_callback()
+            throws ExecutionException, InterruptedException, TimeoutException {
+        // This test verifies that retained messages arriving before SUBACK are properly delivered.
+        // AWS IoT Core may deliver retained messages before acknowledging the subscription.
+        MqttClient client = spy(new MqttClient(deviceConfiguration, (c) -> builder, ses, executorService, kernel));
+        AwsIotMqttClient mockIndividual = mock(AwsIotMqttClient.class);
+
+        // Create a CompletableFuture that we can control to simulate the SUBACK delay
+        CompletableFuture<SubscribeResponse> subscribeResponseFuture = new CompletableFuture<>();
+        when(mockIndividual.subscribe(any())).thenReturn(subscribeResponseFuture);
+        when(client.getNewMqttClient()).thenReturn(mockIndividual);
+        assertFalse(client.connected());
+
+        // Set up a callback to capture the retained message
+        Pair<CompletableFuture<Void>, Consumer<MqttMessage>> retainedMsgCallback = asyncAssertOnConsumer((m) -> {
+            assertEquals("test/retained", m.getTopic());
+            assertEquals("retained-payload", new String(m.getPayload(), StandardCharsets.UTF_8));
+            assertTrue(m.getRetain());
+        });
+
+        // Start the subscription (this won't complete until we complete subscribeResponseFuture)
+        CompletableFuture<SubscribeResponse> subscribeFuture = client.subscribe(
+                Subscribe.builder().topic("test/retained").callback((m) -> {
+                    retainedMsgCallback.getRight().accept(new MqttMessage(m.getTopic(), m.getPayload(),
+                            QualityOfService.getEnumValueFromInteger(m.getQos().getValue()), m.isRetain()));
+                }).build());
+
+        // Get the message handler and simulate a retained message arriving BEFORE SUBACK
+        Consumer<Publish> handler = client.getMessageHandlerForClient(mockIndividual);
+
+        // Simulate retained message arriving before SUBACK
+        // The callback should already be registered, so this message should be delivered
+        handler.accept(Publish.builder()
+                .topic("test/retained")
+                .payload("retained-payload".getBytes(StandardCharsets.UTF_8))
+                .qos(QOS.AT_LEAST_ONCE)
+                .retain(true)
+                .build());
+
+        // Verify the retained message was received (even though SUBACK hasn't arrived yet)
+        retainedMsgCallback.getLeft().get(1, TimeUnit.SECONDS);
+
+        // Now complete the SUBACK to finish the subscription
+        subscribeResponseFuture.complete(new SubscribeResponse(null, QOS.AT_LEAST_ONCE.getValue(), null));
+        subscribeFuture.get(1, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void GIVEN_subscribe_fails_after_retained_message_WHEN_message_arrives_THEN_callback_is_cleaned_up(
+            ExtensionContext context) throws MqttRequestException {
+        ignoreExceptionUltimateCauseOfType(context, RuntimeException.class);
+        // This test verifies that if a subscription fails, the callback is properly removed
+        // so that subsequent messages to that topic are not delivered to a stale callback.
+        MqttClient client = spy(new MqttClient(deviceConfiguration, (c) -> builder, ses, executorService, kernel));
+        AwsIotMqttClient mockIndividual = mock(AwsIotMqttClient.class);
+
+        // Create a CompletableFuture that will fail
+        CompletableFuture<SubscribeResponse> subscribeResponseFuture = new CompletableFuture<>();
+        when(mockIndividual.subscribe(any())).thenReturn(subscribeResponseFuture);
+        when(client.getNewMqttClient()).thenReturn(mockIndividual);
+
+        // Track callback invocations
+        java.util.concurrent.atomic.AtomicInteger callbackCount = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        // Start the subscription
+        CompletableFuture<SubscribeResponse> subscribeFuture = client.subscribe(
+                Subscribe.builder().topic("test/fail").callback((m) -> {
+                    callbackCount.incrementAndGet();
+                }).build());
+
+        // Simulate retained message arriving before SUBACK
+        Consumer<Publish> handler = client.getMessageHandlerForClient(mockIndividual);
+        handler.accept(Publish.builder()
+                .topic("test/fail")
+                .payload("message-before-suback".getBytes(StandardCharsets.UTF_8))
+                .qos(QOS.AT_LEAST_ONCE)
+                .retain(true)
+                .build());
+
+        // The callback should have been invoked for the message before SUBACK
+        assertEquals(1, callbackCount.get());
+
+        // Now fail the subscription with an error
+        subscribeResponseFuture.completeExceptionally(new RuntimeException("Subscription failed"));
+
+        // Verify the subscribe future completed exceptionally
+        assertTrue(subscribeFuture.isCompletedExceptionally());
+
+        // Subsequent messages should NOT be delivered since the subscription failed
+        // and the callback should have been removed
+        handler.accept(Publish.builder()
+                .topic("test/fail")
+                .payload("message-after-failure".getBytes(StandardCharsets.UTF_8))
+                .qos(QOS.AT_LEAST_ONCE)
+                .retain(false)
+                .build());
+
+        // Callback count should still be 1 (no new invocation after failure)
+        assertEquals(1, callbackCount.get());
+    }
+
+    @Test
+    void GIVEN_subscribe_fails_with_reason_code_WHEN_cleanup_THEN_subscription_is_removed()
+            throws MqttRequestException, InterruptedException, ExecutionException {
+        // Test that when subscription fails with a reason code, the subscription is properly cleaned up
+        MqttClient client = spy(new MqttClient(deviceConfiguration, (c) -> builder, ses, executorService, kernel));
+        AwsIotMqttClient mockIndividual = mock(AwsIotMqttClient.class);
+
+        // Create a CompletableFuture that returns a failure reason code
+        CompletableFuture<SubscribeResponse> subscribeResponseFuture = CompletableFuture.completedFuture(
+                new SubscribeResponse(null, SubAckPacket.SubAckReasonCode.NOT_AUTHORIZED.getValue(), "Not authorized"));
+        when(mockIndividual.subscribe(any())).thenReturn(subscribeResponseFuture);
+        when(client.getNewMqttClient()).thenReturn(mockIndividual);
+
+        // Track callback invocations
+        java.util.concurrent.atomic.AtomicInteger callbackCount = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        // Start the subscription - it will complete immediately with failure
+        CompletableFuture<SubscribeResponse> subscribeFuture = client.subscribe(
+                Subscribe.builder().topic("test/notauth").callback((m) -> {
+                    callbackCount.incrementAndGet();
+                }).build());
+
+        // Wait for the subscribe to complete
+        SubscribeResponse response = subscribeFuture.get();
+        assertFalse(response.isSuccessful());
+
+        // Try to send a message - it should not be delivered since subscription failed
+        Consumer<Publish> handler = client.getMessageHandlerForClient(mockIndividual);
+        handler.accept(Publish.builder()
+                .topic("test/notauth")
+                .payload("test".getBytes(StandardCharsets.UTF_8))
+                .qos(QOS.AT_LEAST_ONCE)
+                .build());
+
+        // Callback should not have been invoked since subscription was cleaned up after failure
+        assertEquals(0, callbackCount.get());
+    }
+
     private void withMqttVersion(String version) {
         mqttNamespace.lookup(MqttClient.MQTT_VERSION_KEY).withValue(version);
     }

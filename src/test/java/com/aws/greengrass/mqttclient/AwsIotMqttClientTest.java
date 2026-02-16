@@ -9,6 +9,7 @@ import com.aws.greengrass.config.Topics;
 import com.aws.greengrass.mqttclient.v5.Publish;
 import com.aws.greengrass.mqttclient.v5.QOS;
 import com.aws.greengrass.mqttclient.v5.Subscribe;
+import com.aws.greengrass.mqttclient.v5.SubscribeResponse;
 import com.aws.greengrass.testcommons.testutilities.GGExtension;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,9 +23,11 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import software.amazon.awssdk.crt.mqtt.MqttClientConnection;
 import software.amazon.awssdk.crt.mqtt.MqttClientConnectionEvents;
 import software.amazon.awssdk.crt.mqtt.MqttException;
+import software.amazon.awssdk.crt.mqtt.MqttMessage;
 import software.amazon.awssdk.crt.mqtt.QualityOfService;
 import software.amazon.awssdk.iot.AwsIotMqttConnectionBuilder;
 
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -37,12 +40,14 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionOfType;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionUltimateCauseOfType;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionUltimateCauseWithMessage;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -526,5 +531,126 @@ class AwsIotMqttClientTest {
                 callbackEventManager, executorService, ses);
         client.disableRateLimiting();
         assertTrue(client.isConnectionClosable());
+    }
+
+    @Test
+    void GIVEN_client_WHEN_subscribe_THEN_topic_is_registered_before_subscribe_call()
+            throws ExecutionException, InterruptedException {
+        // This test verifies that the subscription topic is registered BEFORE
+        // calling the MQTT subscribe, which is necessary to handle retained messages
+        // that may arrive before SUBACK.
+
+        // Set up a delayed CompletableFuture to simulate SUBACK delay
+        CompletableFuture<Integer> delayedSubAck = new CompletableFuture<>();
+        when(connection.connect()).thenReturn(CompletableFuture.completedFuture(false));
+        when(connection.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
+        when(connection.subscribe(any(), any())).thenReturn(delayedSubAck);
+        when(builder.withConnectionEventCallbacks(events.capture())).thenReturn(builder);
+        when(builder.build()).thenReturn(connection);
+
+        AwsIotMqttClient client = new AwsIotMqttClient(() -> builder, (x) -> null, "testClient", 0, mockTopic,
+                callbackEventManager, executorService, ses);
+        client.disableRateLimiting();
+
+        // Start subscribe
+        CompletableFuture<SubscribeResponse> subscribeFuture = client.subscribe(Subscribe.builder()
+                .topic("test/retained").qos(QOS.AT_LEAST_ONCE).build());
+
+        // At this point, the subscription should be tracked BEFORE SUBACK arrives
+        // This allows retained messages to be handled before SUBACK
+        assertTrue(client.getSubscriptionTopics().containsKey("test/retained"));
+        assertEquals(QualityOfService.AT_LEAST_ONCE, client.getSubscriptionTopics().get("test/retained"));
+
+        // Now complete the SUBACK
+        delayedSubAck.complete(0);
+        subscribeFuture.get();
+
+        // Topic should still be tracked
+        assertTrue(client.getSubscriptionTopics().containsKey("test/retained"));
+    }
+
+    @Test
+    void GIVEN_subscribe_fails_WHEN_topic_registered_before_subscribe_THEN_topic_is_removed(ExtensionContext context)
+            throws ExecutionException, InterruptedException {
+        // This test verifies that if the subscribe fails, the topic registration is cleaned up
+        ignoreExceptionUltimateCauseOfType(context, RuntimeException.class);
+
+        CompletableFuture<Integer> failingSubAck = new CompletableFuture<>();
+        when(connection.connect()).thenReturn(CompletableFuture.completedFuture(false));
+        when(connection.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
+        when(connection.subscribe(any(), any())).thenReturn(failingSubAck);
+        when(builder.withConnectionEventCallbacks(events.capture())).thenReturn(builder);
+        when(builder.build()).thenReturn(connection);
+
+        AwsIotMqttClient client = new AwsIotMqttClient(() -> builder, (x) -> null, "testClient", 0, mockTopic,
+                callbackEventManager, executorService, ses);
+        client.disableRateLimiting();
+
+        // Start subscribe
+        CompletableFuture<SubscribeResponse> subscribeFuture = client.subscribe(Subscribe.builder()
+                .topic("test/fail").qos(QOS.AT_LEAST_ONCE).build());
+
+        // Topic should be registered before SUBACK
+        assertTrue(client.getSubscriptionTopics().containsKey("test/fail"));
+
+        // Now fail the subscription
+        failingSubAck.completeExceptionally(new RuntimeException("Subscribe failed"));
+
+        // Wait for the future to complete (exceptionally)
+        assertTrue(subscribeFuture.isCompletedExceptionally());
+
+        // Topic should be removed since subscribe failed
+        assertFalse(client.getSubscriptionTopics().containsKey("test/fail"));
+    }
+
+    @Test
+    void GIVEN_retained_message_before_SUBACK_WHEN_message_arrives_THEN_message_handler_can_process_it()
+            throws ExecutionException, InterruptedException {
+        // This test verifies that the message handler setup happens before subscribe
+        // and can process retained messages that arrive before SUBACK
+
+        CompletableFuture<Integer> delayedSubAck = new CompletableFuture<>();
+        when(connection.connect()).thenReturn(CompletableFuture.completedFuture(false));
+        when(connection.disconnect()).thenReturn(CompletableFuture.completedFuture(null));
+        when(connection.subscribe(any(), any())).thenReturn(delayedSubAck);
+        when(builder.withConnectionEventCallbacks(events.capture())).thenReturn(builder);
+        when(builder.build()).thenReturn(connection);
+
+        java.util.concurrent.atomic.AtomicInteger messageCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicReference<Publish> receivedMessage = new java.util.concurrent.atomic.AtomicReference<>();
+
+        AwsIotMqttClient client = new AwsIotMqttClient(() -> builder, (c) -> (message) -> {
+            messageCount.incrementAndGet();
+            receivedMessage.set(message);
+        }, "testClient", 0, mockTopic, callbackEventManager, executorService, ses);
+        client.disableRateLimiting();
+
+        // Capture the message handler that was set on the connection
+        ArgumentCaptor<Consumer<MqttMessage>> handlerCaptor = ArgumentCaptor.forClass(Consumer.class);
+        doNothing().when(connection).onMessage(handlerCaptor.capture());
+
+        // Start subscribe
+        CompletableFuture<SubscribeResponse> subscribeFuture = client.subscribe(Subscribe.builder()
+                .topic("test/retained").qos(QOS.AT_LEAST_ONCE).build());
+
+        // Verify that onMessage was called (message handler registered)
+        verify(connection).onMessage(any());
+
+        // Simulate a retained message arriving before SUBACK
+        Consumer<MqttMessage> messageHandler = handlerCaptor.getValue();
+        MqttMessage retainedMsg = new MqttMessage("test/retained",
+                "retained-data".getBytes(StandardCharsets.UTF_8),
+                QualityOfService.AT_LEAST_ONCE, true);
+        messageHandler.accept(retainedMsg);
+
+        // Verify the message was processed
+        assertEquals(1, messageCount.get());
+        assertNotNull(receivedMessage.get());
+        assertEquals("test/retained", receivedMessage.get().getTopic());
+        assertTrue(receivedMessage.get().isRetain());
+
+        // Now complete the SUBACK
+        delayedSubAck.complete(0);
+        subscribeFuture.get();
     }
 }
