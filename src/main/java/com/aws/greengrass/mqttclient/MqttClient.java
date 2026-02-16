@@ -434,6 +434,11 @@ public class MqttClient implements Closeable {
     /**
      * Subscribe to a MQTT topic.
      *
+     * <p>This method registers the message callback BEFORE sending the SUBSCRIBE packet to the broker.
+     * This ensures that any retained messages that arrive before the SUBACK (subscribe acknowledgment)
+     * are properly delivered to the callback. AWS IoT Core may deliver retained messages before SUBACK,
+     * so registering the callback first prevents message loss.
+     *
      * @param request subscribe request
      * @throws MqttRequestException if the request is invalid for any reason
      */
@@ -453,6 +458,7 @@ public class MqttClient implements Closeable {
                     IotCoreTopicValidator.Operation.SUBSCRIBE);
 
             IndividualMqttClient connection = null;
+            boolean isNewCloudSubscription = false;
             // Use the write scope when identifying the subscriptionTopics that exist
             try (LockScope scope = LockScope.lock(connectionLock.writeLock())) {
                 // TODO: [P41214973] Handle subscriptions with differing QoS (Upgrade 0->1->2)
@@ -465,22 +471,30 @@ public class MqttClient implements Closeable {
                     subscriptions.put(request, existingConnection.get().getValue());
                 } else {
                     connection = getConnection(true);
+                    // Register the callback BEFORE sending the SUBSCRIBE packet to handle retained messages
+                    // that may arrive before SUBACK. AWS IoT Core may deliver retained messages before
+                    // acknowledging the subscription.
                     subscriptions.put(request, connection);
+                    subscriptionTopics.put(new MqttTopic(request.getTopic()), connection);
+                    isNewCloudSubscription = true;
                 }
             }
 
             // Connection isn't null, so we should subscribe to the topic
             if (connection != null) {
                 IndividualMqttClient finalConnection = connection;
+                final boolean finalIsNewCloudSubscription = isNewCloudSubscription;
                 return connection.subscribe(request).whenComplete((i, t) -> {
-                    try (LockScope scope = LockScope.lock(connectionLock.readLock())) {
-                        if (t == null && (i == null || i.isSuccessful())) {
-                            subscriptionTopics.put(new MqttTopic(request.getTopic()), finalConnection);
-                        } else {
+                    // Only handle cleanup on failure - success case is already handled above
+                    if (t != null || (i != null && !i.isSuccessful())) {
+                        try (LockScope scope = LockScope.lock(connectionLock.writeLock())) {
                             subscriptions.remove(request);
-                            if (t != null) {
-                                logger.atError().kv(TOPIC_KEY, request.getTopic()).log("Error subscribing", t);
+                            if (finalIsNewCloudSubscription) {
+                                subscriptionTopics.remove(new MqttTopic(request.getTopic()));
                             }
+                        }
+                        if (t != null) {
+                            logger.atError().kv(TOPIC_KEY, request.getTopic()).log("Error subscribing", t);
                         }
                     }
                 });

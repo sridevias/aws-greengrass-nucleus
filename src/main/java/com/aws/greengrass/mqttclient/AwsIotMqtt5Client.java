@@ -277,6 +277,17 @@ class AwsIotMqtt5Client implements IndividualMqttClient {
         }
     }
 
+    /**
+     * Subscribe to an MQTT topic.
+     *
+     * <p>This method registers the subscription topic BEFORE sending the SUBSCRIBE packet to the broker.
+     * This ensures that any retained messages that arrive before the SUBACK (subscribe acknowledgment)
+     * are properly delivered to the message handler. AWS IoT Core may deliver retained messages before
+     * SUBACK, so registering the subscription first prevents message loss.
+     *
+     * @param subscribe The subscribe request containing topic and callback
+     * @return A CompletableFuture that completes with the subscription response
+     */
     @Override
     public CompletableFuture<SubscribeResponse> subscribe(Subscribe subscribe) {
         try (LockScope ls1 = LockScope.lock(lock)) {
@@ -284,16 +295,21 @@ class AwsIotMqtt5Client implements IndividualMqttClient {
                 logger.atDebug().kv(TOPIC_KEY, subscribe.getTopic()).kv(QOS_KEY, subscribe.getQos().name())
                         .log("Subscribing to topic");
                 inprogressSubscriptions.incrementAndGet();
+                // Register the subscription topic BEFORE sending the SUBSCRIBE packet to handle
+                // retained messages that may arrive before SUBACK. AWS IoT Core may deliver retained
+                // messages before acknowledging the subscription.
+                subscriptionTopics.add(subscribe);
                 return client.subscribe(subscribe.toCrtSubscribePacket()).thenApply(SubscribeResponse::fromCrtSubAck)
                         .whenComplete((r, error) -> {
                             try (LockScope ls2 = LockScope.lock(lock)) {
                                 // reason codes less than or equal to 2 are positive responses
                                 if (error == null && r != null && r.isSuccessful()) {
-                                    subscriptionTopics.add(subscribe);
                                     logger.atDebug().kv(TOPIC_KEY, subscribe.getTopic())
                                             .kv(QOS_KEY, subscribe.getQos().name())
                                             .log("Successfully subscribed to topic");
                                 } else {
+                                    // Remove the subscription topic on failure since subscribe was not successful
+                                    subscriptionTopics.remove(subscribe);
                                     LogEventBuilder l = logger.atError().kv(TOPIC_KEY, subscribe.getTopic());
                                     if (error != null) {
                                         l.cause(error);

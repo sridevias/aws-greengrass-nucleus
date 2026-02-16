@@ -172,6 +172,18 @@ class AwsIotMqttClient implements IndividualMqttClient {
     // client has no timeouts if the connection is dropped, then we do get an exception
     // so we need to retry ourselves. If offline, client waits to be online then tries to subscribe
 
+    /**
+     * Subscribe to an MQTT topic with the given QoS.
+     *
+     * <p>This method registers the subscription topic BEFORE sending the SUBSCRIBE packet to the broker.
+     * This ensures that any retained messages that arrive before the SUBACK (subscribe acknowledgment)
+     * are properly delivered to the message handler. AWS IoT Core may deliver retained messages before
+     * SUBACK, so registering the subscription first prevents message loss.
+     *
+     * @param topic The topic to subscribe to
+     * @param qos The quality of service for the subscription
+     * @return A CompletableFuture that completes with the subscription result
+     */
     private CompletableFuture<Integer> subscribe(String topic, QualityOfService qos) {
         return connect().thenCompose((b) -> {
             logger.atDebug().kv(TOPIC_KEY, topic).kv(QOS_KEY, qos.name())
@@ -179,13 +191,18 @@ class AwsIotMqttClient implements IndividualMqttClient {
             try (LockScope ls1 = LockScope.lock(lock)) {
                 throwIfNoConnection();
                 inprogressSubscriptions.incrementAndGet();
+                // Register the subscription topic BEFORE sending the SUBSCRIBE packet to handle
+                // retained messages that may arrive before SUBACK. AWS IoT Core may deliver retained
+                // messages before acknowledging the subscription.
+                subscriptionTopics.put(topic, qos);
                 return connection.subscribe(topic, qos).whenComplete((i, error) -> {
                     try (LockScope ls2 = LockScope.lock(lock)) {
                         if (error == null) {
-                            subscriptionTopics.put(topic, qos);
                             logger.atDebug().kv(TOPIC_KEY, topic).kv(QOS_KEY, qos.name())
                                     .log("Successfully subscribed to topic");
                         } else {
+                            // Remove the subscription topic on failure since subscribe was not successful
+                            subscriptionTopics.remove(topic);
                             logger.atError().kv(TOPIC_KEY, topic)
                                     .cause(error).log("Error subscribing to topic");
                         }
